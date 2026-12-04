@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Generated / uploaded runtime media
+storage/uploads/*
+storage/processed/*
+storage/audio/*
+storage/exports/*
+!storage/uploads/.gitkeep
+!storage/processed/.gitkeep
+!storage/audio/.gitkeep
+!storage/exports/.gitkeep
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
