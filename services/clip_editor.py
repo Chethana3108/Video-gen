@@ -427,15 +427,22 @@ def run_replace_clip(
             proc_pipe = subprocess.Popen(
                 cmd_pipe,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
             assert proc_pipe.stdin is not None
             try:
                 for frame in frame_iter:
                     proc_pipe.stdin.write(frame.tobytes())
+                proc_pipe.stdin.flush()
+            except BrokenPipeError:
+                pass
             finally:
-                proc_pipe.stdin.close()
+                try:
+                    proc_pipe.stdin.close()
+                except Exception:
+                    pass
+                proc_pipe.stdin = None
             _, stderr_bytes = proc_pipe.communicate(timeout=180)
             if proc_pipe.returncode != 0 or not mid_path.exists():
                 raise RuntimeError(f"Scene rawvideo encode failed: {stderr_bytes.decode(errors='ignore')[-350:]}")
