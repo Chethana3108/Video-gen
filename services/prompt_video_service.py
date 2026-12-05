@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 from google import genai
+from google.genai import types
 from PIL import Image
 
 from config import GEMINI_API_KEY, GEMINI_MODEL, PROCESSED_DIR, UPLOAD_DIR
@@ -49,6 +50,14 @@ def _target_dimensions(aspect_ratio: Optional[str], resolution: str) -> Optional
     return None
 
 
+def _create_gemini_client(api_key: str) -> genai.Client:
+    """Create a Gemini SDK client pinned to v1beta (required for gemini-omni-* video models)."""
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+
+
 def check_prompt_video_status(api_key: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
     active_key = (api_key or GEMINI_API_KEY).strip()
     now = time.time()
@@ -79,7 +88,7 @@ def check_prompt_video_status(api_key: Optional[str] = None, force: bool = False
 
     if model_available:
         try:
-            client = genai.Client(api_key=active_key)
+            client = _create_gemini_client(active_key)
             client.interactions.create(
                 model=GEMINI_MODEL,
                 input="Reply with OK.",
@@ -227,7 +236,7 @@ def _call_video_generation(
     raw_out: Path,
 ) -> tuple[Path, str]:
     active_key = (api_key or GEMINI_API_KEY).strip()
-    client = genai.Client(api_key=active_key)
+    client = _create_gemini_client(active_key)
 
     gen_cfg: Dict[str, Any] = {}
     if not randomize_seed:
