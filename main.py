@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import mimetypes
 import shutil
 import subprocess
@@ -16,9 +17,16 @@ from pydantic import BaseModel
 from config import AUDIO_DIR, EXPORTS_DIR, PROCESSED_DIR, SAMPLES_DIR, UPLOAD_DIR
 from core import bria_client, elevenlabs_client
 from core.sitecore_dam import SitecoreDAMClient
+from core.sitecore_stream import SitecoreStreamClient
 from core.video_utils import ensure_browser_compatible, get_video_metadata
 from job_manager import create_job, get_job, list_jobs
 from services.bria_service import run_bria_replace_background, run_bria_remove_background
+from services.brand_kit_service import (
+    apply_brand_guardrails_to_prompt,
+    get_brand_kit,
+    refine_prompt_with_gpt,
+    validate_video_against_brand_kit,
+)
 from services.clip_editor import run_replace_clip, run_trim_clip
 from services.prompt_video_service import (
     check_prompt_video_status,
@@ -32,8 +40,10 @@ from services.voiceover_service import (
     suggest_scripts,
 )
 
+logger = logging.getLogger(__name__)
 app = FastAPI(title="AI Video Studio Backend", version="3.0.0")
 dam_client = SitecoreDAMClient()
+stream_client = SitecoreStreamClient()
 
 app.add_middleware(
     CORSMiddleware,
@@ -148,7 +158,103 @@ def elevenlabs_status(force: bool = False):
     return elevenlabs_client.check_status(force=force)
 
 
+# ----------------------------- Sitecore Stream Brand Kits ----------------------------- #
+
+
+@app.get("/api/stream/brandkits")
+def list_stream_brandkits():
+    try:
+        kits = stream_client.list_brand_kits()
+        return {"brandkits": kits, "total": len(kits)}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed loading Brand Kits from Sitecore Stream: {exc}",
+        )
+
+
+@app.get("/api/stream/brandkits/{brandkit_id}")
+def get_stream_brandkit(brandkit_id: str, refresh: bool = False):
+    try:
+        return get_brand_kit(stream_client, dam_client, brandkit_id, force_refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Failed loading Sitecore Stream Brand Kit '{brandkit_id}': {exc}",
+        )
+
+
+class ValidateBrandVideoRequest(BaseModel):
+    video_id: str
+    brandkit_id: str
+    prompt: Optional[str] = None
+    script_text: Optional[str] = None
+    full_audit: bool = False
+
+
+@app.post("/api/brand/validate-video")
+def validate_brand_video_endpoint(req: ValidateBrandVideoRequest):
+    src = _resolve_video_path(req.video_id)
+    try:
+        kit = get_brand_kit(stream_client, dam_client, req.brandkit_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Sitecore Stream Brand Kit '{req.brandkit_id}' not found: {exc}",
+        )
+    try:
+        return validate_video_against_brand_kit(
+            stream_client=stream_client,
+            video_path=src,
+            brand_kit=kit,
+            prompt=req.prompt,
+            script_text=req.script_text,
+            full_audit=req.full_audit,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Sitecore Stream Brand Review failed: {exc}")
+
+
+class RefineBrandPromptRequest(BaseModel):
+    prompt: str
+    negative_prompt: str = ""
+    mode: str = "t2v"
+    brandkit_id: Optional[str] = None
+    checks: List[Dict[str, Any]] = []
+    recommendations: List[str] = []
+
+
+@app.post("/api/brand/refine-prompt")
+def refine_brand_prompt_endpoint(req: RefineBrandPromptRequest):
+    kit: Optional[Dict[str, Any]] = None
+    if req.brandkit_id:
+        try:
+            kit = get_brand_kit(stream_client, dam_client, req.brandkit_id)
+        except Exception as exc:
+            logger.warning("Continuing prompt refinement without full Brand Kit '%s': %s", req.brandkit_id, exc)
+    try:
+        return refine_prompt_with_gpt(
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt,
+            mode=req.mode,
+            brand_kit=kit,
+            checks=req.checks,
+            recommendations=req.recommendations,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"GPT prompt refinement failed: {exc}")
+
+
 # ----------------------------- Sitecore Content Hub DAM ----------------------------- #
+
+
+@app.get("/api/dam/brands")
+def list_dam_brands():
+    try:
+        brands = dam_client.list_brands()
+        return {"brands": brands, "total": len(brands)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed loading brands from Sitecore DAM: {exc}")
 
 
 @app.get("/api/dam/assets")
@@ -156,6 +262,7 @@ def list_dam_assets(
     response: Response,
     media_type: Optional[str] = Query(default="all", description="Filter by 'video', 'image', or 'all'"),
     query: Optional[str] = None,
+    brand_id: Optional[int] = None,
     take: Optional[int] = Query(default=None, ge=1),
 ):
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
@@ -167,11 +274,13 @@ def list_dam_assets(
             media_type=media_type or "all",
             take=effective_take,
             filter_query=query,
+            brand_id=brand_id,
         )
         return {
             "assets": assets,
             "total": len(assets),
             "media_type": media_type or "all",
+            "brand_id": brand_id,
             "browse_url": dam_client.browse_url,
             "realtime": True,
         }
@@ -416,27 +525,60 @@ class TextToVideoRequest(BaseModel):
     seed: int = 42
     randomize_seed: bool = True
     api_key: Optional[str] = None
+    brandkit_id: Optional[str] = None
+    brand_id: Optional[int] = None
 
 
 @app.post("/api/generate/text-to-video")
 def generate_text_to_video_endpoint(req: TextToVideoRequest, background_tasks: BackgroundTasks):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+
+    brand_kit = None
+    brand_name = None
+    dam_brand_id = req.brand_id
+    final_prompt = req.prompt.strip()
+    final_neg = req.negative_prompt
+
+    if req.brandkit_id:
+        brand_kit = get_brand_kit(stream_client, dam_client, req.brandkit_id)
+        brand_name = brand_kit.get("brand_name") or brand_kit.get("name")
+        dam_brand_id = dam_brand_id or brand_kit.get("dam_brand_id")
+        guarded = apply_brand_guardrails_to_prompt(
+            brand_kit=brand_kit,
+            prompt=final_prompt,
+            negative_prompt=final_neg,
+        )
+        final_prompt = guarded["prompt"]
+        final_neg = guarded["negative_prompt"]
+
     job = create_job(
         "text_to_video",
-        {"prompt": req.prompt, "aspect_ratio": req.aspect_ratio, "resolution": req.resolution},
+        {
+            "prompt": req.prompt,
+            "aspect_ratio": req.aspect_ratio,
+            "resolution": req.resolution,
+            "brandkit_id": req.brandkit_id,
+            "brand_id": dam_brand_id,
+            "brand_name": brand_name,
+        },
     )
     background_tasks.add_task(
         run_text_to_video_job,
         job_id=job["job_id"],
-        prompt=req.prompt.strip(),
-        negative_prompt=req.negative_prompt,
+        prompt=final_prompt,
+        negative_prompt=final_neg,
         aspect_ratio=req.aspect_ratio,
         resolution=req.resolution,
         duration_seconds=req.duration_seconds,
         seed=req.seed,
         randomize_seed=req.randomize_seed,
         api_key=req.api_key,
+        brand_id=dam_brand_id,
+        brandkit_id=req.brandkit_id,
+        brand_name=brand_name,
+        brand_kit=brand_kit,
+        stream_client=stream_client if brand_kit else None,
     )
     return job
 
@@ -453,9 +595,11 @@ def generate_image_to_video_endpoint(
     seed: int = Form(42),
     randomize_seed: bool = Form(True),
     api_key: Optional[str] = Form(None),
+    brandkit_id: Optional[str] = Form(None),
+    brand_id: Optional[int] = Form(None),
 ):
     source_asset_name: Optional[str] = None
-    brand_id: Optional[int] = None
+    resolved_brand_id: Optional[int] = brand_id
     brand_name: Optional[str] = None
 
     if asset_id is not None:
@@ -474,7 +618,8 @@ def generate_image_to_video_endpoint(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Failed downloading image from Sitecore DAM: {exc}")
         source_asset_name = details.get("title") or details.get("filename") or orig.name
-        brand_id = details.get("brand_id")
+        if not resolved_brand_id:
+            resolved_brand_id = details.get("brand_id")
         brand_name = details.get("brand_name")
     elif image is not None and image.filename:
         orig = Path(image.filename or "frame.png")
@@ -485,6 +630,22 @@ def generate_image_to_video_endpoint(
     else:
         raise HTTPException(status_code=400, detail="Either an uploaded image or a Sitecore DAM asset_id is required.")
 
+    brand_kit = None
+    final_prompt = prompt.strip() or "Smooth cinematic motion"
+    final_neg = negative_prompt
+
+    if brandkit_id:
+        brand_kit = get_brand_kit(stream_client, dam_client, brandkit_id)
+        brand_name = brand_name or brand_kit.get("brand_name") or brand_kit.get("name")
+        resolved_brand_id = resolved_brand_id or brand_kit.get("dam_brand_id")
+        guarded = apply_brand_guardrails_to_prompt(
+            brand_kit=brand_kit,
+            prompt=final_prompt,
+            negative_prompt=final_neg,
+        )
+        final_prompt = guarded["prompt"]
+        final_neg = guarded["negative_prompt"]
+
     job = create_job(
         "image_to_video",
         {
@@ -492,14 +653,17 @@ def generate_image_to_video_endpoint(
             "image": orig.name,
             "source_asset_id": asset_id,
             "source_asset_name": source_asset_name,
+            "brandkit_id": brandkit_id,
+            "brand_id": resolved_brand_id,
+            "brand_name": brand_name,
         },
     )
     background_tasks.add_task(
         run_image_to_video_job,
         job_id=job["job_id"],
         image_path=str(saved),
-        prompt=prompt.strip() or "Smooth cinematic motion",
-        negative_prompt=negative_prompt,
+        prompt=final_prompt,
+        negative_prompt=final_neg,
         resolution=resolution,
         duration_seconds=duration_seconds,
         seed=seed,
@@ -507,8 +671,11 @@ def generate_image_to_video_endpoint(
         api_key=api_key,
         source_asset_id=asset_id,
         source_asset_name=source_asset_name,
-        brand_id=brand_id,
+        brand_id=resolved_brand_id,
+        brandkit_id=brandkit_id,
         brand_name=brand_name,
+        brand_kit=brand_kit,
+        stream_client=stream_client if brand_kit else None,
     )
     return job
 
@@ -552,6 +719,7 @@ def bria_replace_bg_endpoint(
     output_container_and_codec: str = Form("mp4_h264"),
     preserve_audio: bool = Form(True),
     auto_trim: bool = Form(False),
+    brandkit_id: Optional[str] = Form(None),
     background_file: Optional[UploadFile] = File(None),
 ):
     src = _resolve_video_path(video_id)
@@ -563,18 +731,29 @@ def bria_replace_bg_endpoint(
             shutil.copyfileobj(background_file.file, out_fh, length=1024 * 1024)
         bg_path = str(saved_bg)
 
-    job = create_job("replace_background", {"video": src.name, "mode": mode})
+    brand_kit = get_brand_kit(stream_client, dam_client, brandkit_id) if brandkit_id else None
+    final_bg_prompt = background_prompt
+    if brand_kit and mode == "prompt":
+        guarded = apply_brand_guardrails_to_prompt(
+            brand_kit=brand_kit,
+            prompt=background_prompt or "modern architectural photography studio",
+        )
+        final_bg_prompt = guarded["prompt"]
+
+    job = create_job("replace_background", {"video": src.name, "mode": mode, "brandkit_id": brandkit_id})
     background_tasks.add_task(
         run_bria_replace_background,
         job_id=job["job_id"],
         video_path=str(src),
         mode=mode,
-        background_prompt=background_prompt,
+        background_prompt=final_bg_prompt,
         background_color=background_color,
         background_file_path=bg_path,
         output_container_and_codec=output_container_and_codec,
         preserve_audio=preserve_audio,
         auto_trim=auto_trim,
+        brand_kit=brand_kit,
+        stream_client=stream_client if brand_kit else None,
     )
     return job
 
@@ -606,14 +785,21 @@ class SuggestScriptsRequest(BaseModel):
     topic: str = ""
     video_duration: float = 8.0
     tone: str = "Professional"
+    brandkit_id: Optional[str] = None
 
 
 @app.post("/api/voiceover/suggest-scripts")
 def suggest_scripts_endpoint(req: SuggestScriptsRequest):
+    brand_kit = (
+        get_brand_kit(stream_client, dam_client, req.brandkit_id)
+        if req.brandkit_id
+        else None
+    )
     return suggest_scripts(
         topic=req.topic,
         video_duration=req.video_duration,
         tone=req.tone,
+        brand_kit=brand_kit,
     )
 
 
@@ -688,6 +874,8 @@ class MergeVoiceoverRequest(BaseModel):
     original_audio_volume: float = 0.25
     keep_original_audio: bool = False
     auto_sync: bool = True
+    brandkit_id: Optional[str] = None
+    script_text: Optional[str] = None
 
 
 @app.post("/api/voiceover/merge")
@@ -695,7 +883,7 @@ def merge_voiceover_endpoint(req: MergeVoiceoverRequest):
     video_path = _resolve_video_path(req.video_id)
     audio_path = _resolve_video_path(req.audio_filename)
     stem = f"vo_{uuid.uuid4().hex[:8]}"
-    return merge_voiceover_to_video(
+    res = merge_voiceover_to_video(
         video_path=video_path,
         audio_path=audio_path,
         output_stem=stem,
@@ -705,6 +893,18 @@ def merge_voiceover_endpoint(req: MergeVoiceoverRequest):
         keep_original_audio=req.keep_original_audio,
         auto_sync=req.auto_sync,
     )
+    if req.brandkit_id:
+        try:
+            kit = get_brand_kit(stream_client, dam_client, req.brandkit_id)
+            res["brand_compliance"] = validate_video_against_brand_kit(
+                stream_client=stream_client,
+                video_path=res["local_path"],
+                brand_kit=kit,
+                script_text=req.script_text,
+            )
+        except Exception as exc:
+            logger.warning("Stream Brand Review skipped on voiceover merge: %s", exc)
+    return res
 
 
 # ----------------------------- Clip Editor ----------------------------- #

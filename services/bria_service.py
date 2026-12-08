@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from config import PROCESSED_DIR, UPLOAD_DIR
 from core import bria_client
@@ -12,6 +12,7 @@ from core.video_utils import (
     solid_color_mp4,
 )
 from job_manager import update_job
+from services.brand_kit_service import validate_video_against_brand_kit
 
 
 def _codec_ext(codec: str) -> str:
@@ -128,6 +129,8 @@ def run_bria_replace_background(
     output_container_and_codec: str = "mp4_h264",
     preserve_audio: bool = True,
     auto_trim: bool = False,
+    brand_kit: Optional[Dict[str, Any]] = None,
+    stream_client: Optional[Any] = None,
 ) -> None:
     try:
         src = Path(video_path)
@@ -219,6 +222,18 @@ def run_bria_replace_background(
             if generate_webm_preview(out_file, webm_preview):
                 preview_url = f"/api/files/processed/{webm_preview.name}"
 
+        compliance = None
+        if brand_kit and stream_client:
+            try:
+                compliance = validate_video_against_brand_kit(
+                    stream_client=stream_client,
+                    video_path=out_file,
+                    brand_kit=brand_kit,
+                    prompt=background_prompt or f"Background ({mode}: {background_color})",
+                )
+            except Exception as comp_exc:
+                update_job(job_id, log=f"Stream Brand Review skipped: {comp_exc}")
+
         update_job(
             job_id,
             status="completed",
@@ -231,6 +246,10 @@ def run_bria_replace_background(
                 "filename": out_file.name,
                 "local_path": str(out_file),
                 "has_alpha": False,
+                "brandkit_id": brand_kit.get("brandkit_id") if brand_kit else None,
+                "brand_id": brand_kit.get("dam_brand_id") if brand_kit else None,
+                "brand_name": brand_kit.get("brand_name") if brand_kit else None,
+                "brand_compliance": compliance,
                 "metadata": get_video_metadata(out_file),
             },
         )

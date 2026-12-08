@@ -4,7 +4,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
@@ -137,8 +137,13 @@ def suggest_scripts(
     topic: str,
     video_duration: float,
     tone: str = "Professional",
+    brand_kit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    clean_topic = topic.strip() or "our latest product experience"
+    clean_topic = topic.strip() or (
+        f"{brand_kit.get('brand_name')} showcase" if brand_kit else "our latest product experience"
+    )
+    effective_tone = (brand_kit or {}).get("tone_of_voice") or tone
+    brand_prefix = f"{brand_kit.get('brand_name')}: " if brand_kit and brand_kit.get("brand_name") else ""
     avail = max(0.8, float(video_duration) - 0.25)
     target_words = max(3, int(round(avail * 2.4)))
 
@@ -146,49 +151,53 @@ def suggest_scripts(
         candidates = [
             {
                 "style": "Punchy Hook",
-                "tone": tone,
-                "text": _trim_words_to_budget(f"Meet {clean_topic}, built to stand out.", target_words),
+                "tone": effective_tone,
+                "text": _trim_words_to_budget(f"Meet {brand_prefix}{clean_topic}, built to stand out.", target_words),
             },
             {
                 "style": "Direct Studio",
-                "tone": "Confident",
-                "text": _trim_words_to_budget(f"Elevate every frame with {clean_topic}.", target_words),
+                "tone": effective_tone,
+                "text": _trim_words_to_budget(f"Elevate every frame with {brand_prefix}{clean_topic}.", target_words),
             },
             {
                 "style": "Minimal Impact",
-                "tone": "Modern",
-                "text": _trim_words_to_budget(f"Pure precision in {clean_topic}.", target_words),
+                "tone": effective_tone,
+                "text": _trim_words_to_budget(f"Pure precision in {brand_prefix}{clean_topic}.", target_words),
             },
         ]
     else:
         candidates = [
             {
                 "style": "Storytelling Flow",
-                "tone": tone,
+                "tone": effective_tone,
                 "text": _trim_words_to_budget(
-                    f"Every great moment deserves clarity. Discover how {clean_topic} transforms ordinary visuals into refined studio stories with effortless precision and unmistakable style.",
+                    f"Every great moment deserves clarity. Discover how {brand_prefix}{clean_topic} transforms ordinary visuals into refined studio stories with effortless precision and unmistakable style.",
                     target_words,
                 ),
             },
             {
                 "style": "Punchy Commercial",
-                "tone": "Energetic",
+                "tone": effective_tone,
                 "text": _trim_words_to_budget(
-                    f"Ready to upgrade the frame? {clean_topic} brings crisp detail, seamless motion, and studio-grade polish from the very first second to the final cut.",
+                    f"Ready to upgrade the frame? {brand_prefix}{clean_topic} brings crisp detail, seamless motion, and studio-grade polish from the very first second to the final cut.",
                     target_words,
                 ),
             },
             {
                 "style": "Editorial Documentary",
-                "tone": "Warm",
+                "tone": effective_tone,
                 "text": _trim_words_to_budget(
-                    f"Behind every frame lies intentional craft. With {clean_topic}, light, rhythm, and focus align naturally to tell your story at the right pace.",
+                    f"Behind every frame lies intentional craft. With {brand_prefix}{clean_topic}, light, rhythm, and focus align naturally to tell your story at the right pace.",
                     target_words,
                 ),
             },
         ]
 
+    forbidden = [str(t).strip() for t in ((brand_kit or {}).get("banned_words") or []) if str(t).strip()]
     for item in candidates:
+        for term in forbidden:
+            item["text"] = re.sub(rf"\b{re.escape(term)}\b", "", item["text"], flags=re.IGNORECASE).strip()
+            item["text"] = re.sub(r"\s{2,}", " ", item["text"])
         wc = len(item["text"].split())
         item["word_count"] = wc
         item["estimated_sec"] = round(wc / 2.4, 2)

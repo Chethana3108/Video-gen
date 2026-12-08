@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import shutil
 import subprocess
 import time
@@ -12,10 +13,11 @@ from google import genai
 from google.genai import types
 from PIL import Image
 
-from config import GEMINI_API_KEY, GEMINI_MODEL, PROCESSED_DIR, UPLOAD_DIR
+from config import BASE_DIR, GEMINI_API_KEY, GEMINI_MODEL, PROCESSED_DIR, UPLOAD_DIR
 from core.sitecore_dam import SitecoreDAMClient
 from core.video_utils import get_video_metadata
 from job_manager import update_job
+from services.brand_kit_service import validate_video_against_brand_kit
 
 _STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 
@@ -118,16 +120,92 @@ def check_prompt_video_status(api_key: Optional[str] = None, force: bool = False
     return data
 
 
+def _resize_and_encode_png(rgb: Image.Image, dest_preview: Path) -> tuple[str, str]:
+    w, h = rgb.size
+    scale = min(1.0, 1280 / max(w, h))
+    if scale < 1.0:
+        rgb = rgb.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    rgb.save(dest_preview, format="PNG")
+    raw = dest_preview.read_bytes()
+    return base64.b64encode(raw).decode("utf-8"), "image/png"
+
+
 def _prepare_image_b64(image_path: Path, dest_preview: Path) -> tuple[str, str]:
     with Image.open(image_path) as im:
         rgb = im.convert("RGB")
-        w, h = rgb.size
-        scale = min(1.0, 1280 / max(w, h))
-        if scale < 1.0:
-            rgb = rgb.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-        rgb.save(dest_preview, format="PNG")
-    raw = dest_preview.read_bytes()
-    return base64.b64encode(raw).decode("utf-8"), "image/png"
+        return _resize_and_encode_png(rgb, dest_preview)
+
+
+_LOGO_VALID_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+_LOGO_DIR_CANDIDATES = (
+    BASE_DIR / "logo referance",
+    BASE_DIR / "logo_reference",
+    BASE_DIR / "logo reference",
+    BASE_DIR.parent / "Video-gen-main" / "logo referance",
+)
+
+
+def _should_attach_brand_logo(prompt: str) -> bool:
+    """Return True when the generation prompt positively requests a brand/Cadila logo."""
+    if not prompt or not prompt.strip():
+        return False
+    cleaned = re.sub(
+        r"\b(?:no|without|avoid|remove|exclude)\s+(?:any\s+|the\s+|a\s+)?logos?\b",
+        " ",
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    if re.search(
+        r"\b(?:cadila(?:'s|\s+pharmaceuticals)?\s+logo|brand\s+logo|company\s+logo|official\s+logo|logo)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return True
+    return bool(
+        re.search(r"\bcadila\b", cleaned, re.IGNORECASE)
+        and re.search(r"\blogo\b", cleaned, re.IGNORECASE)
+    )
+
+
+def _find_logo_reference_path(prompt: str = "", brand_name: Optional[str] = None) -> Optional[Path]:
+    """Locate the matching logo reference image (defaulting to Cadila logo in logo referance)."""
+    candidates: List[Path] = []
+    for directory in _LOGO_DIR_CANDIDATES:
+        if directory.exists() and directory.is_dir():
+            for p in sorted(directory.iterdir()):
+                if p.is_file() and p.suffix.lower() in _LOGO_VALID_EXTS:
+                    candidates.append(p)
+            if candidates:
+                break
+
+    if not candidates:
+        return None
+
+    hints = f"{brand_name or ''} {prompt or ''}".lower()
+    if "cadila" in hints:
+        for c in candidates:
+            if "cadila" in c.stem.lower():
+                return c
+
+    tokens = {t for t in re.findall(r"[a-z0-9]{3,}", hints) if t not in {"logo", "brand", "video", "with"}}
+    for c in candidates:
+        stem_l = c.stem.lower()
+        if any(tok in stem_l for tok in tokens):
+            return c
+
+    return candidates[0]
+
+
+def _prepare_logo_reference_b64(logo_path: Path, dest_preview: Path) -> tuple[str, str]:
+    """Composite any transparent logo PNG cleanly onto white so Gemini preserves exact colors/text."""
+    with Image.open(logo_path) as im:
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            rgb = Image.alpha_composite(white_bg, rgba).convert("RGB")
+        else:
+            rgb = im.convert("RGB")
+        return _resize_and_encode_png(rgb, dest_preview)
 
 
 def _ensure_browser_mp4(
@@ -288,6 +366,11 @@ def run_text_to_video_job(
     seed: int = 42,
     randomize_seed: bool = True,
     api_key: Optional[str] = None,
+    brand_id: Optional[int] = None,
+    brandkit_id: Optional[str] = None,
+    brand_name: Optional[str] = None,
+    brand_kit: Optional[Dict[str, Any]] = None,
+    stream_client: Optional[Any] = None,
 ) -> None:
     try:
         ar_desc = ASPECT_RATIOS.get(aspect_ratio, "16:9 landscape")
@@ -301,18 +384,41 @@ def run_text_to_video_job(
             + (f"Avoid: {negative_prompt.strip()}" if negative_prompt.strip() else "")
         )
 
+        logo_path: Optional[Path] = None
+        if _should_attach_brand_logo(prompt):
+            logo_path = _find_logo_reference_path(prompt=prompt, brand_name=brand_name)
+
+        if logo_path is not None:
+            logo_preview = UPLOAD_DIR / f"{job_id}_logo_ref.png"
+            logo_b64, logo_mime = _prepare_logo_reference_b64(logo_path, logo_preview)
+            full_prompt_with_logo = (
+                f"{full_prompt}\n\n"
+                "EXACT BRAND LOGO REFERENCE REQUIREMENT: The attached reference image is the official brand logo "
+                f"({logo_path.stem}). Reproduce this exact logo faithfully in the generated video — preserving its "
+                "exact typography, lettering, emblem shapes, proportions, and colors without inventing or altering any logo design."
+            )
+            gen_input: Any = [
+                {"type": "text", "text": full_prompt_with_logo},
+                {"type": "image", "data": logo_b64, "mime_type": logo_mime},
+            ]
+        else:
+            gen_input = full_prompt
+
         update_job(
             job_id,
             status="running",
             progress=15,
             message=f"Preparing {res_key} prompt-to-video request...",
-            log=f"Prompt-to-Video ({dur_int}s, {res_desc}, {ar_desc})",
+            log=(
+                f"Prompt-to-Video ({dur_int}s, {res_desc}, {ar_desc})"
+                + (f" + exact logo reference ({logo_path.name})" if logo_path else "")
+            ),
         )
 
         raw_out = PROCESSED_DIR / f"{job_id}_raw.mp4"
         _, notes = _call_video_generation(
             job_id=job_id,
-            input_payload=full_prompt,
+            input_payload=gen_input,
             api_key=api_key,
             seed=seed,
             randomize_seed=randomize_seed,
@@ -323,6 +429,18 @@ def run_text_to_video_job(
         final_out = PROCESSED_DIR / f"{job_id}_generated.mp4"
         _ensure_browser_mp4(raw_out, final_out, aspect_ratio=aspect_ratio, resolution=res_key)
         meta = get_video_metadata(final_out)
+
+        compliance = None
+        if brand_kit and stream_client:
+            try:
+                compliance = validate_video_against_brand_kit(
+                    stream_client=stream_client,
+                    video_path=final_out,
+                    brand_kit=brand_kit,
+                    prompt=prompt,
+                )
+            except Exception as comp_exc:
+                update_job(job_id, log=f"Stream Brand Review skipped: {comp_exc}")
 
         update_job(
             job_id,
@@ -336,10 +454,16 @@ def run_text_to_video_job(
                 "filename": final_out.name,
                 "suggested_filename": SitecoreDAMClient.generate_suggested_filename(
                     prompt=prompt,
+                    brand_name=brand_name,
                     ext="mp4",
                     tool_label="TextToVideo",
                 ),
                 "prompt": prompt,
+                "brand_id": brand_id,
+                "brandkit_id": brandkit_id,
+                "brand_name": brand_name,
+                "logo_reference_used": logo_path.name if logo_path else None,
+                "brand_compliance": compliance,
                 "local_path": str(final_out),
                 "has_alpha": False,
                 "notes": notes,
@@ -371,7 +495,10 @@ def run_image_to_video_job(
     source_asset_id: Optional[int] = None,
     source_asset_name: Optional[str] = None,
     brand_id: Optional[int] = None,
+    brandkit_id: Optional[str] = None,
     brand_name: Optional[str] = None,
+    brand_kit: Optional[Dict[str, Any]] = None,
+    stream_client: Optional[Any] = None,
 ) -> None:
     try:
         src = Path(image_path)
@@ -386,18 +513,42 @@ def run_image_to_video_job(
             + (f"Avoid: {negative_prompt.strip()}" if negative_prompt.strip() else "")
         )
 
+        logo_path: Optional[Path] = None
+        if _should_attach_brand_logo(prompt):
+            logo_path = _find_logo_reference_path(prompt=prompt, brand_name=brand_name)
+
+        input_items: List[Dict[str, Any]]
+        if logo_path is not None:
+            logo_preview = UPLOAD_DIR / f"{job_id}_logo_ref.png"
+            logo_b64, logo_mime = _prepare_logo_reference_b64(logo_path, logo_preview)
+            motion_prompt_with_logo = (
+                f"{motion_prompt}\n\n"
+                "IMAGE REFERENCE ROLES:\n"
+                "- Image 1 is the starting scene frame to animate.\n"
+                f"- Image 2 is the exact official brand logo reference ({logo_path.stem}). "
+                "Reproduce Image 2's exact typography, lettering, emblem shapes, proportions, and colors faithfully whenever the logo is shown."
+            )
+            input_items = [
+                {"type": "text", "text": motion_prompt_with_logo},
+                {"type": "image", "data": b64_str, "mime_type": mime},
+                {"type": "image", "data": logo_b64, "mime_type": logo_mime},
+            ]
+        else:
+            input_items = [
+                {"type": "text", "text": motion_prompt},
+                {"type": "image", "data": b64_str, "mime_type": mime},
+            ]
+
         update_job(
             job_id,
             status="running",
             progress=18,
             message=f"Preparing starting image frame ({res_key})...",
-            log=f"Prepared {preview_img.name} for Image-to-Video ({dur_int}s, {res_key})",
+            log=(
+                f"Prepared {preview_img.name} for Image-to-Video ({dur_int}s, {res_key})"
+                + (f" + exact logo reference ({logo_path.name})" if logo_path else "")
+            ),
         )
-
-        input_items: List[Dict[str, Any]] = [
-            {"type": "text", "text": motion_prompt},
-            {"type": "image", "data": b64_str, "mime_type": mime},
-        ]
 
         raw_out = PROCESSED_DIR / f"{job_id}_raw.mp4"
         _, notes = _call_video_generation(
@@ -413,6 +564,18 @@ def run_image_to_video_job(
         final_out = PROCESSED_DIR / f"{job_id}_i2v.mp4"
         _ensure_browser_mp4(raw_out, final_out, resolution=res_key)
         meta = get_video_metadata(final_out)
+
+        compliance = None
+        if brand_kit and stream_client:
+            try:
+                compliance = validate_video_against_brand_kit(
+                    stream_client=stream_client,
+                    video_path=final_out,
+                    brand_kit=brand_kit,
+                    prompt=prompt,
+                )
+            except Exception as comp_exc:
+                update_job(job_id, log=f"Stream Brand Review skipped: {comp_exc}")
 
         update_job(
             job_id,
@@ -435,6 +598,10 @@ def run_image_to_video_job(
                 "source_asset_id": source_asset_id,
                 "source_asset_name": source_asset_name,
                 "brand_id": brand_id,
+                "brandkit_id": brandkit_id,
+                "brand_name": brand_name,
+                "logo_reference_used": logo_path.name if logo_path else None,
+                "brand_compliance": compliance,
                 "local_path": str(final_out),
                 "has_alpha": False,
                 "notes": notes,

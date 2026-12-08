@@ -30,6 +30,7 @@ _WORKSPACE_DIR = _VIDEO_GEN_DIR.parent
 for _env_candidate in (
     _BACKEND_DIR / ".env",
     _VIDEO_GEN_DIR / ".env",
+    _VIDEO_GEN_DIR / "gemini_brand_image_api" / ".env",
     _WORKSPACE_DIR / "gemini_brand_image_api" / ".env",
 ):
     if _env_candidate.exists():
@@ -192,17 +193,174 @@ class SitecoreDAMClient:
             return "image"
         return None
 
+    def list_brand_guidelines(self) -> List[Dict[str, Any]]:
+        """Fetches all BrandGuideline entities dynamically from Sitecore Content Hub DAM."""
+        headers = self._auth_headers()
+        url = f"{self.ch_url}/api/entities/query?query=Definition.Name=='BrandGuideline'&take=50"
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return []
+        return resp.json().get("items", [])
+
+    def get_brand_guideline_for_brand(self, brand_name: str) -> Optional[Dict[str, Any]]:
+        """Finds the matching active BrandGuideline entity in Sitecore DAM by BrandName."""
+        target = (brand_name or "").strip().lower()
+        if not target:
+            return None
+        items = self.list_brand_guidelines()
+        for item in items:
+            props = item.get("properties") or {}
+            bname = str(props.get("BrandName") or "").strip().lower()
+            is_active = props.get("IsActive")
+            if bname == target and (is_active is None or bool(is_active)):
+                return item
+        return None
+
+    def list_brands(self) -> List[Dict[str, Any]]:
+        """Lists all M.Brand entities dynamically from Sitecore Content Hub DAM."""
+        headers = self._auth_headers()
+        url = f"{self.ch_url}/api/entities/query?query=Definition.Name=='M.Brand'&take=50"
+        resp = requests.get(url, headers=headers, timeout=15)
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+
+        guideline_names = set()
+        try:
+            for g in self.list_brand_guidelines():
+                gp = g.get("properties") or {}
+                if gp.get("IsActive") is False:
+                    continue
+                gname = str(gp.get("BrandName") or "").strip().lower()
+                if gname:
+                    guideline_names.add(gname)
+        except Exception:
+            pass
+
+        brands: List[Dict[str, Any]] = []
+        for item in items:
+            props = item.get("properties") or {}
+            bid = item.get("id")
+            bname = (
+                props.get("BrandName")
+                or (props.get("BrandLabel") or {}).get("en-US")
+                or f"Brand #{bid}"
+            )
+            label = (props.get("BrandLabel") or {}).get("en-US") or bname
+            desc = (props.get("BrandDescription") or {}).get("en-US") or ""
+            synonyms = (props.get("BrandSynonyms") or {}).get("en-US") or ""
+            brands.append(
+                {
+                    "id": bid,
+                    "identifier": item.get("identifier"),
+                    "name": bname,
+                    "label": label,
+                    "description": desc,
+                    "synonyms": synonyms,
+                    "has_guidelines": str(bname).strip().lower() in guideline_names,
+                }
+            )
+        brands.sort(key=lambda b: str(b["name"]).lower())
+        return brands
+
+    def get_brand_entity(self, brand_id: int) -> Dict[str, Any]:
+        """Fetches a single M.Brand entity by ID."""
+        headers = self._auth_headers()
+        resp = requests.get(f"{self.ch_url}/api/entities/{brand_id}", headers=headers, timeout=15)
+        if resp.status_code != 200:
+            raise ValueError(f"Brand #{brand_id} not found in Sitecore DAM.")
+        item = resp.json()
+        props = item.get("properties") or {}
+        bname = (
+            props.get("BrandName")
+            or (props.get("BrandLabel") or {}).get("en-US")
+            or f"Brand #{brand_id}"
+        )
+        return {
+            "id": brand_id,
+            "identifier": item.get("identifier"),
+            "name": bname,
+            "label": (props.get("BrandLabel") or {}).get("en-US") or bname,
+            "description": (props.get("BrandDescription") or {}).get("en-US") or "",
+            "synonyms": (props.get("BrandSynonyms") or {}).get("en-US") or "",
+        }
+
+    def get_brand_linked_assets(self, brand_id: int, take: int = 80) -> List[Dict[str, Any]]:
+        """Fetches all assets (images, videos, logos, PDFs) linked to a brand via PCMBrandToAsset."""
+        query = f"Parent('PCMBrandToAsset').id=={int(brand_id)}"
+        headers = self._auth_headers()
+        encoded_query = urllib.parse.quote(query, safe="='()")
+        url = f"{self.ch_url}/api/entities/query?query={encoded_query}&take={min(100, max(1, take))}"
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return []
+
+        items = resp.json().get("items", [])
+        results: List[Dict[str, Any]] = []
+        for item in items:
+            props = item.get("properties") or {}
+            rels = item.get("relations") or {}
+            user_del_rel = rels.get("UserToDeletedAsset") or {}
+            if props.get("DeletedOn") or user_del_rel.get("parent"):
+                continue
+
+            aid = item.get("id")
+            fname = props.get("FileName") or ""
+            title = props.get("Title") or fname or f"Asset_{aid}"
+            fprops = (props.get("FileProperties") or {}).get("properties") or {}
+            content_type = fprops.get("content_type") or _guess_mime_type(fname)
+            ext = fprops.get("extension") or (fname.rsplit(".", 1)[-1].lower() if "." in fname else "")
+            media_kind = self._classify_media_type(fname, content_type)
+            if not media_kind:
+                if ext == "svg" or "svg" in content_type.lower():
+                    media_kind = "logo"
+                elif ext in ("pdf", "txt", "json", "docx"):
+                    media_kind = "document"
+                else:
+                    media_kind = "other"
+
+            rend_dict = item.get("renditions") or {}
+            thumb_url = None
+            for pref in ("preview", "bigthumbnail", "thumbnail", "downloadPreview", "downloadOriginal"):
+                plist = rend_dict.get(pref)
+                if plist and isinstance(plist, list) and len(plist) > 0:
+                    cand = (plist[0] or {}).get("href")
+                    if cand and "no-image" not in cand:
+                        thumb_url = cand
+                        break
+            if not thumb_url and media_kind in ("image", "video"):
+                thumb_url = self._get_asset_delivery_url(aid, preferred=["preview", "bigthumbnail", "thumbnail"])
+
+            results.append(
+                {
+                    "id": aid,
+                    "title": title,
+                    "filename": fname,
+                    "media_type": media_kind,
+                    "extension": ext,
+                    "mime_type": content_type,
+                    "thumbnail_url": thumb_url,
+                }
+            )
+        results.sort(key=lambda x: x["id"], reverse=True)
+        return results
+
     def list_assets(
         self,
         media_type: str = "all",
         take: Optional[int] = None,
         filter_query: Optional[str] = None,
+        brand_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Lists available image and/or video assets in Sitecore Content Hub DAM in real time.
         Excludes soft-deleted or rejected assets and sorts newest assets first.
         """
-        items = self._fetch_all_asset_entities("Definition.Name=='M.Asset'")
+        query = (
+            f"Parent('PCMBrandToAsset').id=={int(brand_id)}"
+            if brand_id
+            else "Definition.Name=='M.Asset'"
+        )
+        items = self._fetch_all_asset_entities(query)
         assets: List[Dict[str, Any]] = []
         target_type = (media_type or "all").lower()
 
