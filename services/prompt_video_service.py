@@ -39,6 +39,21 @@ def _normalize_resolution(resolution: Optional[str]) -> str:
     return val if val in RESOLUTION_SHORT_SIDE else "720p"
 
 
+def _normalize_aspect_ratio(aspect_ratio: Optional[str]) -> Optional[str]:
+    if not aspect_ratio:
+        return None
+    val = aspect_ratio.strip().lower()
+    if val in ("auto", "original", "none"):
+        return None
+    if val in ("16:9", "16/9", "landscape"):
+        return "16:9"
+    if val in ("9:16", "9/16", "portrait", "vertical"):
+        return "9:16"
+    if val in ("1:1", "1/1", "square"):
+        return "1:1"
+    return None
+
+
 def _target_dimensions(aspect_ratio: Optional[str], resolution: str) -> Optional[tuple[int, int]]:
     short_side = RESOLUTION_SHORT_SIDE.get(_normalize_resolution(resolution), 720)
     if aspect_ratio == "16:9":
@@ -373,9 +388,10 @@ def run_text_to_video_job(
     stream_client: Optional[Any] = None,
 ) -> None:
     try:
-        ar_desc = ASPECT_RATIOS.get(aspect_ratio, "16:9 landscape")
+        normalized_ar = _normalize_aspect_ratio(aspect_ratio) or "16:9"
+        ar_desc = ASPECT_RATIOS.get(normalized_ar, "16:9 landscape")
         res_key = _normalize_resolution(resolution)
-        dims = _target_dimensions(aspect_ratio, res_key)
+        dims = _target_dimensions(normalized_ar, res_key)
         res_desc = f"{res_key} ({dims[0]}x{dims[1]})" if dims else res_key
         dur_int = max(3, min(15, int(round(duration_seconds))))
         full_prompt = (
@@ -427,7 +443,7 @@ def run_text_to_video_job(
 
         update_job(job_id, progress=90, message=f"Finalizing {res_key} playable MP4...")
         final_out = PROCESSED_DIR / f"{job_id}_generated.mp4"
-        _ensure_browser_mp4(raw_out, final_out, aspect_ratio=aspect_ratio, resolution=res_key)
+        _ensure_browser_mp4(raw_out, final_out, aspect_ratio=normalized_ar, resolution=res_key)
         meta = get_video_metadata(final_out)
 
         compliance = None
@@ -462,6 +478,7 @@ def run_text_to_video_job(
                 "brand_id": brand_id,
                 "brandkit_id": brandkit_id,
                 "brand_name": brand_name,
+                "aspect_ratio": normalized_ar,
                 "logo_reference_used": logo_path.name if logo_path else None,
                 "brand_compliance": compliance,
                 "local_path": str(final_out),
@@ -487,6 +504,7 @@ def run_image_to_video_job(
     image_path: str,
     prompt: str,
     negative_prompt: str = "",
+    aspect_ratio: Optional[str] = None,
     resolution: str = "720p",
     duration_seconds: float = 5.0,
     seed: int = 42,
@@ -505,11 +523,17 @@ def run_image_to_video_job(
         preview_img = UPLOAD_DIR / f"{job_id}_input.png"
         b64_str, mime = _prepare_image_b64(src, preview_img)
 
+        normalized_ar = _normalize_aspect_ratio(aspect_ratio)
+        ar_desc = ASPECT_RATIOS.get(normalized_ar, "") if normalized_ar else ""
         res_key = _normalize_resolution(resolution)
+        dims = _target_dimensions(normalized_ar, res_key) if normalized_ar else None
+        res_desc = f"{res_key} ({dims[0]}x{dims[1]})" if dims else res_key
+        format_clause = f"{res_desc} {ar_desc}".strip() if ar_desc else f"{res_desc} HD"
         dur_int = max(3, min(15, int(round(duration_seconds))))
         motion_prompt = (
-            f"Animate this reference image into a smooth {dur_int}-second {res_key} HD cinematic video:\n"
-            f"{prompt.strip()}\n"
+            f"Animate this reference image into a smooth {dur_int}-second {format_clause} cinematic video:\n"
+            + (f"Target framing: {ar_desc} ({dims[0]}x{dims[1]}).\n" if dims and ar_desc else "")
+            + f"{prompt.strip()}\n"
             + (f"Avoid: {negative_prompt.strip()}" if negative_prompt.strip() else "")
         )
 
@@ -562,7 +586,7 @@ def run_image_to_video_job(
 
         update_job(job_id, progress=90, message=f"Finalizing {res_key} playable MP4...")
         final_out = PROCESSED_DIR / f"{job_id}_i2v.mp4"
-        _ensure_browser_mp4(raw_out, final_out, resolution=res_key)
+        _ensure_browser_mp4(raw_out, final_out, aspect_ratio=normalized_ar, resolution=res_key)
         meta = get_video_metadata(final_out)
 
         compliance = None
@@ -600,6 +624,7 @@ def run_image_to_video_job(
                 "brand_id": brand_id,
                 "brandkit_id": brandkit_id,
                 "brand_name": brand_name,
+                "aspect_ratio": normalized_ar,
                 "logo_reference_used": logo_path.name if logo_path else None,
                 "brand_compliance": compliance,
                 "local_path": str(final_out),
